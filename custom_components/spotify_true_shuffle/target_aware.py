@@ -40,6 +40,9 @@ class TargetAwareTrueShuffleCoordinator(TrueShuffleCoordinator):
             tid for tid in loaded.get("manual_excluded", [])
             if tid in self.state.get("source_tracks", {})
         ]
+        self.state["target_write_in_progress"] = bool(loaded.get("target_write_in_progress"))
+        if self.state["target_write_in_progress"]:
+            self._queue_full_rebuild()
         self.state["target_snapshot"] = loaded.get("target_snapshot")
         self.state["target_external_change_pending"] = bool(
             loaded.get("target_external_change_pending", False)
@@ -49,6 +52,14 @@ class TargetAwareTrueShuffleCoordinator(TrueShuffleCoordinator):
             tid for tid in loaded.get("pending_source_additions", [])
             if tid in self.state.get("source_tracks", {})
         ]
+        # One-time recovery for the confirmed accidental mass exclusion.
+        self.state["bulk_exclusion_recovery_v1"] = bool(loaded.get("bulk_exclusion_recovery_v1"))
+        if not self.state["bulk_exclusion_recovery_v1"]:
+            if self.target_id == "6yTiGD4mAYVC3OuozsKfvB" and len(self.manual_excluded_set) >= 1613:
+                self.state["manual_excluded"] = []
+                self._queue_full_rebuild()
+            self.state["bulk_exclusion_recovery_v1"] = True
+            await self._save()
 
     @property
     def manual_excluded_set(self) -> set[str]:
@@ -84,7 +95,9 @@ class TargetAwareTrueShuffleCoordinator(TrueShuffleCoordinator):
         first_track_id: str | None = None
         first_track_name: str | None = None
         total = 0
+        received = 0
         offset = 0
+        before = self._snapshot_id(await self._spotify("get_playlist", playlist_id=self.target_id))
 
         while True:
             page = await self._spotify(
@@ -97,6 +110,9 @@ class TargetAwareTrueShuffleCoordinator(TrueShuffleCoordinator):
                 total = int(page.get("total") or 0)
 
             items = page.get("items") or []
+            if page.get("total") is None or int(page["total"]) != total:
+                raise RuntimeError("Inconsistent target playlist total")
+            received += len(items)
             for item in items:
                 track = item.get("track") or {}
                 track_id = track.get("id")
@@ -116,7 +132,13 @@ class TargetAwareTrueShuffleCoordinator(TrueShuffleCoordinator):
 
             if not page.get("next"):
                 break
+            if not items or received >= total:
+                raise RuntimeError("Invalid target pagination")
             offset += 50
+
+        after = self._snapshot_id(await self._spotify("get_playlist", playlist_id=self.target_id))
+        if not before or before != after or received != total or len(all_ids) != total:
+            raise RuntimeError("Incomplete or changing target playlist; refusing reconciliation")
 
         return {
             "total": total,
@@ -186,6 +208,7 @@ class TargetAwareTrueShuffleCoordinator(TrueShuffleCoordinator):
         for tid in physical_remaining:
             current_cycle_set.add(tid)
 
+        self._guard_exclusions(excluded)
         self.state["manual_excluded"] = excluded_tail
         self.state["order"] = played_order + new_cycle_order + excluded_tail
         self.state["target_total"] = int(target.get("total") or 0)
@@ -212,6 +235,11 @@ class TargetAwareTrueShuffleCoordinator(TrueShuffleCoordinator):
         self.state["target_external_change_pending"] = False
         await self._save()
 
+    def _guard_exclusions(self, missing: set[str]) -> None:
+        newly_missing = missing - self.manual_excluded_set
+        if len(newly_missing) > 20:
+            raise RuntimeError("Unexpected bulk target deletion; refusing reconciliation")
+
     async def _async_capture_manual_edits_before_cleanup(self) -> None:
         """Protect manual deletions before engine cleanup mutates the target playlist."""
         target = await self._async_fetch_target_contents()
@@ -228,6 +256,8 @@ class TargetAwareTrueShuffleCoordinator(TrueShuffleCoordinator):
             tid for tid in current_cycle_ids
             if tid not in physical_set and tid not in additions
         }
+
+        self._guard_exclusions(missing)
 
         # Prevent a pending skipped-track move from re-adding a track that the user
         # manually deleted from TRUE SHUFFLE before the cleanup ran.
@@ -334,25 +364,35 @@ class TargetAwareTrueShuffleCoordinator(TrueShuffleCoordinator):
         # Do not carry manual deletions from the previous cycle into an explicit forced
         # rebuild (new cycle / user-requested reshuffle). Normal automatic cleanup does
         # capture them before touching Spotify.
-        if not force and self._target_update_safe():
+        if not force and self._target_update_safe() and not self.state.get("pending_full_rebuild") and not self.state.get("target_write_in_progress"):
             try:
                 await self._async_capture_manual_edits_before_cleanup()
             except Exception as err:  # noqa: BLE001
                 _LOGGER.warning("Unable to capture manual target edits before cleanup: %s", err)
+                raise
 
+        if not force and (not self.state.get("pending_target_rebuild") or not self._target_update_safe()):
+            return
+        self.state["target_write_in_progress"] = True
+        await self._save()
         await super().async_apply_target_changes(force=force)
 
         if not self.state.get("pending_target_rebuild"):
             self.state["pending_source_additions"] = []
             try:
+                target = await self._async_fetch_target_contents()
+                if target["source_ids"] != self.remaining_ids or target["foreign_count"]:
+                    raise RuntimeError("Target write verification failed")
+                self.state["target_write_in_progress"] = False
                 await self._async_reconcile_target_playlist()
             except Exception as err:  # noqa: BLE001
                 # The engine write already succeeded. Keep a pending external reconcile
                 # marker instead of failing the whole update solely because verification
                 # of manual edits could not complete.
                 self.state["target_external_change_pending"] = True
+                self._queue_full_rebuild()
                 await self._save()
-                _LOGGER.warning("Unable to reconcile target after cleanup: %s", err)
+                raise
 
     async def async_start_new_cycle(self) -> None:
         # New cycle always starts from the full source playlist. Manual exclusions are
